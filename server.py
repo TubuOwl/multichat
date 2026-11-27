@@ -1,12 +1,15 @@
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
-import json, os, time, asyncio, re, html, secrets
+import json, os, time, asyncio, re, html, secrets, logging
 from urllib.parse import quote, urlparse
 
 import requests as http_requests
 from collections import defaultdict
 import psycopg
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("server")
 
 REQUIRED_ENV = ["DATABASE_URL", "GROQ_API_KEY", "BAN_SECRET"]
 missing_env = [name for name in REQUIRED_ENV if not os.environ.get(name)]
@@ -16,8 +19,10 @@ if missing_env:
 DATABASE_URL = os.environ["DATABASE_URL"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 BAN_SECRET = os.environ["BAN_SECRET"]
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 
-conn = psycopg.connect(DATABASE_URL)
+# autocommit supaya satu query gagal tidak membuat semua query berikutnya ikut gagal
+conn = psycopg.connect(DATABASE_URL, autocommit=True)
 with conn.cursor() as cur:
     cur.execute("""
         CREATE TABLE IF NOT EXISTS room_stats (
@@ -32,11 +37,31 @@ with conn.cursor() as cur:
         VALUES (1)
         ON CONFLICT (id) DO NOTHING
     """)
-    conn.commit()
+
+STAT_COLUMNS = {"total_joins", "total_messages", "total_songs"}
+
+
+def get_conn():
+    global conn
+    if conn.closed:
+        conn = psycopg.connect(DATABASE_URL, autocommit=True)
+    return conn
+
+
+def bump_stat(column: str):
+    """Naikkan counter statistik. Tidak pernah melempar error ke pemanggil."""
+    if column not in STAT_COLUMNS:
+        return
+    try:
+        with get_conn().cursor() as cur:
+            cur.execute(f"UPDATE room_stats SET {column} = {column} + 1 WHERE id = 1")
+    except Exception as e:
+        log.warning("DB update %s gagal: %r", column, e)
+
 
 app = FastAPI()
 
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_API_URL = "https://api.groq.com/openai/v1/responses"
 MACHA_SYSTEM = (
     "Your name is Macha. Reply in under 30 words, tsundere personality, "
     "casual English slang. Never ask things like 'how can I help', just answer "
@@ -53,29 +78,91 @@ MAX_IFRAME_URL_LEN = 1000
 MAX_IFRAME_TITLE_LEN = 100
 MAX_BUBBLE_WORDS = 10
 MAX_BUBBLE_CHARS = 200
+MAX_MACHA_REPLY_CHARS = 300
 ALLOWED_URL_SCHEMES = {"http", "https"}
 DEFAULT_THUMB = "https://i.imgur.com/21CjTu1.gif"
+
+# Macha
+MENTION_RE = re.compile(r"@macha\b", re.IGNORECASE)
+MACHA_NAME = "Macha"
+MACHA_USER_COOLDOWN = 8        # detik antar panggilan per user
+MACHA_MAX_CONCURRENT = 3       # maksimal panggilan Groq bersamaan
+macha_semaphore = asyncio.Semaphore(MACHA_MAX_CONCURRENT)
+macha_last_call: dict[WebSocket, float] = {}
+
+# Rate limit sederhana per IP untuk endpoint HTTP /chat/macha
+HTTP_MACHA_LIMIT = 5
+HTTP_MACHA_WINDOW = 30
+http_macha_times: dict[str, list] = defaultdict(list)
+
 
 def safe_equal(a: str, b: str) -> bool:
     return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
+
+def _extract_text(data: dict) -> str:
+    """Ambil teks jawaban dari respons Responses API."""
+    if data.get("output_text"):
+        return str(data["output_text"]).strip()
+    parts = []
+    for item in data.get("output", []):
+        if item.get("type") == "message":
+            for c in item.get("content", []):
+                if c.get("type") in ("output_text", "text") and c.get("text"):
+                    parts.append(c["text"])
+    return "".join(parts).strip()
+
+
 def call_groq(prompt: str) -> str:
     payload = {
-        "model": "llama-3.3-70b-versatile",
-        "messages": [
-            {"role": "system", "content": MACHA_SYSTEM},
-            {"role": "user", "content": prompt},
-        ],
+        "model": GROQ_MODEL,
+        "instructions": MACHA_SYSTEM,
+        "input": prompt,
         "temperature": 0.8,
-        "max_tokens": 200,
-        "stream": False,
+        # model gpt-oss memakai token untuk reasoning, jadi batasnya dibuat longgar
+        "max_output_tokens": 600,
+        "reasoning": {"effort": "low"},
     }
-    res = http_requests.post(GROQ_API_URL, json=payload, headers=GROQ_HEADERS, timeout=15)
-    res.raise_for_status()
-    return res.json()["choices"][0]["message"]["content"].strip()
+    res = http_requests.post(GROQ_API_URL, json=payload, headers=GROQ_HEADERS, timeout=30)
+    # kalau model yang dipakai tidak mendukung parameter reasoning, ulangi tanpa itu
+    if res.status_code == 400 and "reasoning" in res.text.lower():
+        payload.pop("reasoning")
+        res = http_requests.post(GROQ_API_URL, json=payload, headers=GROQ_HEADERS, timeout=30)
+    if not res.ok:
+        log.error("Groq %s: %s", res.status_code, res.text[:300])
+        res.raise_for_status()
+    text = _extract_text(res.json())
+    if not text:
+        raise ValueError("Groq returned empty output")
+    return text
+
+
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def http_macha_limited(ip: str) -> bool:
+    now = time.time()
+    times = [t for t in http_macha_times[ip] if now - t < HTTP_MACHA_WINDOW]
+    if len(times) >= HTTP_MACHA_LIMIT:
+        http_macha_times[ip] = times
+        return True
+    times.append(now)
+    http_macha_times[ip] = times
+    # bersihkan IP lama supaya dict tidak membengkak
+    if len(http_macha_times) > 5000:
+        for k in [k for k, v in http_macha_times.items() if not v or now - v[-1] > HTTP_MACHA_WINDOW]:
+            http_macha_times.pop(k, None)
+    return False
+
 
 @app.post("/chat/macha")
 async def chat_macha(request: Request):
+    if http_macha_limited(client_ip(request)):
+        return JSONResponse({"text": "Slow down, baka."}, status_code=429)
     try:
         body = await request.json()
     except Exception:
@@ -88,27 +175,36 @@ async def chat_macha(request: Request):
     if len(prompt) > MAX_CHAT_MESSAGE_LEN:
         return JSONResponse({"text": "Message too long."}, status_code=400)
     try:
-        text = call_groq(prompt)
+        text = await asyncio.to_thread(call_groq, prompt)
         return JSONResponse({"text": text})
-    except Exception:
+    except Exception as e:
+        log.error("/chat/macha gagal: %r", e)
         return JSONResponse({"text": "Something went wrong, try again later."}, status_code=500)
+
 
 @app.get("/favicon.ico")
 async def favicon():
     return FileResponse("static/favicon.ico")
 
+
 @app.get("/stats")
 async def stats():
-    with conn.cursor() as cur:
-        cur.execute("""
-            SELECT total_joins, total_messages, total_songs
-            FROM room_stats
-            WHERE id = 1
-        """)
-        joins, messages, songs = cur.fetchone()
+    try:
+        with get_conn().cursor() as cur:
+            cur.execute("""
+                SELECT total_joins, total_messages, total_songs
+                FROM room_stats
+                WHERE id = 1
+            """)
+            joins, messages, songs = cur.fetchone()
+    except Exception as e:
+        log.error("/stats gagal: %r", e)
+        return JSONResponse({"error": "Database unavailable."}, status_code=503)
     return {"joins": joins, "messages": messages, "songs": songs}
 
+
 _TENOR_QUERY_RE = re.compile(r"^[a-zA-Z0-9 _-]+$")
+
 
 @app.get("/tenor")
 async def tenor_search(q: str, page: int = 0):
@@ -121,7 +217,7 @@ async def tenor_search(q: str, page: int = 0):
     url = f"https://tenor.com/id/search/{keyword}"
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
-        res = http_requests.get(url, headers=headers, timeout=8)
+        res = await asyncio.to_thread(http_requests.get, url, headers=headers, timeout=8)
         page_html = res.text
     except Exception:
         return JSONResponse({"results": [], "error": "Search failed."}, status_code=502)
@@ -136,6 +232,7 @@ async def tenor_search(q: str, page: int = 0):
         "has_prev": page > 0,
         "total": len(results),
     })
+
 
 yt_state = {
     "videoId": "", "title": "", "is_playing": False,
@@ -162,6 +259,7 @@ spam_times: dict[WebSocket, dict] = defaultdict(lambda: defaultdict(list))
 spam_strikes: dict[WebSocket, int] = defaultdict(int)
 banned_names: set = set()
 
+
 def check_rate_limit(ws: WebSocket, msg_type: str) -> bool:
     cfg = RATE_LIMITS.get(msg_type)
     if not cfg:
@@ -175,6 +273,7 @@ def check_rate_limit(ws: WebSocket, msg_type: str) -> bool:
     spam_times[ws][msg_type].append(now)
     return False
 
+
 def sanitize_emoji(raw: str) -> str:
     import unicodedata
     chars = list(str(raw).strip())
@@ -185,12 +284,14 @@ def sanitize_emoji(raw: str) -> str:
         result += chars[1]
     return html.escape(result)
 
+
 def sanitize_text(raw: str, max_words: int = 10, max_chars: int = 200) -> str:
     raw = str(raw)
     if len(raw) > max_chars:
         return ""
     cleaned = " ".join(raw.strip().split()[:max_words])
     return html.escape(cleaned)
+
 
 def is_safe_url(url: str) -> bool:
     if not url or len(url) > MAX_IFRAME_URL_LEN:
@@ -201,11 +302,13 @@ def is_safe_url(url: str) -> bool:
         return False
     return parsed.scheme in ALLOWED_URL_SCHEMES and bool(parsed.netloc)
 
+
 def get_viewer_list():
     return [
         {"name": v["name"], "color": v["color"], "joined_at": v["joined_at"]}
         for v in clients.values() if v.get("name")
     ]
+
 
 async def broadcast(data: dict, exclude: WebSocket = None):
     msg = json.dumps(data)
@@ -222,6 +325,7 @@ async def broadcast(data: dict, exclude: WebSocket = None):
     if dead:
         await _broadcast_viewers_safe()
 
+
 async def broadcast_bytes(data: bytes, exclude: WebSocket = None):
     dead = []
     for ws in list(clients):
@@ -234,8 +338,10 @@ async def broadcast_bytes(data: bytes, exclude: WebSocket = None):
     for ws in dead:
         clients.pop(ws, None)
 
+
 async def broadcast_viewers():
     await broadcast({"type": "viewer_list", "viewers": get_viewer_list(), "count": len(clients)})
+
 
 async def _broadcast_viewers_safe():
     msg = json.dumps({"type": "viewer_list", "viewers": get_viewer_list(), "count": len(clients)})
@@ -245,11 +351,14 @@ async def _broadcast_viewers_safe():
         except Exception:
             clients.pop(ws, None)
 
+
 async def remove_client(ws: WebSocket):
     clients.pop(ws, None)
     spam_times.pop(ws, None)
     spam_strikes.pop(ws, None)
+    macha_last_call.pop(ws, None)
     await broadcast_viewers()
+
 
 async def kick_spammer(ws: WebSocket, reason: str = "Spam detected!"):
     name = clients.get(ws, {}).get("name", "anon")
@@ -261,6 +370,33 @@ async def kick_spammer(ws: WebSocket, reason: str = "Spam detected!"):
     await remove_client(ws)
     await broadcast({"type": "notif", "msg": f"⚠️ {name} was kicked: {reason}"})
 
+
+async def macha_reply(prompt: str, asker: str):
+    """Jalan di background task: panggil Groq tanpa memblokir loop websocket."""
+    try:
+        async with macha_semaphore:
+            answer = await asyncio.to_thread(call_groq, prompt)
+    except Exception as e:
+        log.error("Macha gagal menjawab %s: %r", asker, e)
+        return
+    answer = answer[:MAX_MACHA_REPLY_CHARS]
+    await broadcast({
+        "type": "bubble",
+        "text": html.escape(answer),
+        "name": MACHA_NAME,
+        "color": "#ff69b4",
+    })
+
+
+def spawn_task(coro):
+    task = asyncio.create_task(coro)
+    task.add_done_callback(
+        lambda t: t.exception() and log.error("Background task error: %r", t.exception())
+        if not t.cancelled() else None
+    )
+    return task
+
+
 @app.get("/ban")
 async def ban_user(name: str, secret: str):
     if not safe_equal(secret, BAN_SECRET):
@@ -271,6 +407,7 @@ async def ban_user(name: str, secret: str):
         await kick_spammer(ws, "You have been banned by an admin.")
     return JSONResponse({"banned": name})
 
+
 @app.get("/unban")
 async def unban_user(name: str, secret: str):
     if not safe_equal(secret, BAN_SECRET):
@@ -278,11 +415,13 @@ async def unban_user(name: str, secret: str):
     banned_names.discard(name.lower())
     return JSONResponse({"unbanned": name})
 
+
 @app.get("/banned")
 async def list_banned(secret: str):
     if not safe_equal(secret, BAN_SECRET):
         return JSONResponse({"error": "Unauthorized"}, status_code=403)
     return JSONResponse({"banned": list(banned_names)})
+
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
@@ -297,13 +436,7 @@ async def websocket_endpoint(ws: WebSocket):
         "joined_at": int(time.time() * 1000),
         "last_vn_duration": 0,
     }
-    with conn.cursor() as cur:
-        cur.execute("""
-            UPDATE room_stats
-            SET total_joins = total_joins + 1
-            WHERE id = 1
-        """)
-        conn.commit()
+    bump_stat("total_joins")
 
     await ws.send_text(json.dumps({
         "type": "sync", **yt_state,
@@ -339,7 +472,10 @@ async def websocket_endpoint(ws: WebSocket):
         while True:
             msg_data = await ws.receive()
 
-            if "bytes" in msg_data:
+            if msg_data.get("type") == "websocket.disconnect":
+                break
+
+            if "bytes" in msg_data and msg_data["bytes"] is not None:
                 if not clients[ws]["name"]:
                     continue
                 if check_rate_limit(ws, "voice"):
@@ -359,7 +495,7 @@ async def websocket_endpoint(ws: WebSocket):
                 await broadcast_bytes(audio, exclude=ws)
                 continue
 
-            if "text" not in msg_data:
+            if msg_data.get("text") is None:
                 continue
 
             raw_text = msg_data["text"]
@@ -403,7 +539,8 @@ async def websocket_endpoint(ws: WebSocket):
                 if not new_name:
                     await ws.send_text(json.dumps({"type": "warn", "msg": "Invalid name."}))
                     continue
-                if any(
+                # nama Macha dicadangkan supaya tidak ada yang menyamar jadi bot
+                if new_name.lower() == MACHA_NAME.lower() or any(
                     c["name"].lower() == new_name.lower()
                     for c in clients.values()
                     if c is not clients[ws]
@@ -431,34 +568,38 @@ async def websocket_endpoint(ws: WebSocket):
                         break
                     await ws.send_text(json.dumps({"type": "warn", "msg": "Slow down! No bubble spam."}))
                     continue
-                text = sanitize_text(msg.get("text", ""), max_words=MAX_BUBBLE_WORDS, max_chars=MAX_BUBBLE_CHARS)
+
+                raw_bubble = str(msg.get("text", ""))
+                # Cek @macha pada teks ASLI, sebelum dipotong 10 kata / 200 karakter.
+                mentioned = bool(MENTION_RE.search(raw_bubble))
+                text = sanitize_text(
+                    raw_bubble,
+                    max_words=MAX_BUBBLE_WORDS,
+                    max_chars=MAX_CHAT_MESSAGE_LEN if mentioned else MAX_BUBBLE_CHARS,
+                )
                 if not text:
                     continue
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        UPDATE room_stats
-                        SET total_messages = total_messages + 1
-                        WHERE id = 1
-                    """)
-                    conn.commit()
+
+                bump_stat("total_messages")
                 await broadcast({
                     "type": "bubble", "text": text,
                     "name": clients[ws].get("name", ""),
                     "color": clients[ws].get("color", "#fff"),
                 }, exclude=ws)
-                if "@macha" in text.lower():
-                    prompt = text.lower().replace("@macha", "").strip()
-                    if prompt and len(prompt) <= MAX_CHAT_MESSAGE_LEN:
-                        try:
-                            answer = call_groq(prompt)
-                            await broadcast({
-                                "type": "bubble",
-                                "text": html.escape(answer),
-                                "name": "Macha",
-                                "color": "#ff69b4",
-                            })
-                        except Exception:
-                            pass
+
+                if mentioned:
+                    prompt = MENTION_RE.sub("", raw_bubble).strip()
+                    if not prompt or len(prompt) > MAX_CHAT_MESSAGE_LEN:
+                        continue
+                    now = time.time()
+                    if now - macha_last_call.get(ws, 0) < MACHA_USER_COOLDOWN:
+                        await ws.send_text(json.dumps({"type": "warn", "msg": "Macha is busy, wait a bit."}))
+                        continue
+                    if macha_semaphore.locked():
+                        await ws.send_text(json.dumps({"type": "warn", "msg": "Macha is swamped, try again."}))
+                        continue
+                    macha_last_call[ws] = now
+                    spawn_task(macha_reply(prompt, name))
 
             elif t == "reaction":
                 if not clients[ws].get("name"):
@@ -507,7 +648,8 @@ async def websocket_endpoint(ws: WebSocket):
                 if len(video_id) < 5:
                     continue
                 try:
-                    oembed = http_requests.get(
+                    oembed = await asyncio.to_thread(
+                        http_requests.get,
                         f"https://www.youtube.com/oembed?url=https://youtu.be/{video_id}",
                         timeout=5,
                     )
@@ -526,13 +668,7 @@ async def websocket_endpoint(ws: WebSocket):
                     current_time=0,
                 )
                 iframe_state.update(url="", title="", thumb="", active=False)
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        UPDATE room_stats
-                        SET total_songs = total_songs + 1
-                        WHERE id = 1
-                    """)
-                    conn.commit()
+                bump_stat("total_songs")
                 await broadcast({
                     "type": "load", **yt_state,
                     "by": clients[ws].get("name", ""),
@@ -571,16 +707,21 @@ async def websocket_endpoint(ws: WebSocket):
                 yt_state["current_time"] = ct if isinstance(ct, (int, float)) else yt_state["current_time"]
 
     except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        log.warning("WebSocket error: %r", e)
+    finally:
         await remove_client(ws)
-    except Exception:
-        await remove_client(ws)
+
 
 if os.path.exists("static"):
     app.mount("/static", StaticFiles(directory="static"), name="static")
 
+
 @app.get("/")
 async def root():
     return FileResponse("static/index.html")
+
 
 if __name__ == "__main__":
     import uvicorn
