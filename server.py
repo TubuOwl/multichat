@@ -64,7 +64,7 @@ app = FastAPI()
 GROQ_API_URL = "https://api.groq.com/openai/v1/responses"
 MACHA_SYSTEM = (
     "Your name is Macha. Reply in under 30 words, tsundere personality, "
-    "casual English slang. Never ask things like 'how can I help', just answer "
+    "casual Indonesian slang. Never ask things like 'how can I help', just answer "
     "directly in a tsundere style. No need to be polite."
 )
 GROQ_HEADERS = {"Content-Type": "application/json", "Authorization": f"Bearer {GROQ_API_KEY}"}
